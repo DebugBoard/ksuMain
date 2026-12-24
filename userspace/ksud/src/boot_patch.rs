@@ -293,15 +293,16 @@ mod android {
 
         let current_slot = Command::new(BOOTCTL_PATH)
             .arg("get-current-slot")
-            .output()?
-            .stdout;
-        let current_slot = String::from_utf8(current_slot)?;
+            .output()?;
+        ensure!(current_slot.status.success(), "Failed to get current slot");
+        let current_slot = String::from_utf8(current_slot.stdout)?;
         let current_slot = current_slot.trim();
         let target_slot = i32::from(current_slot == "0");
 
-        Command::new(BOOTCTL_PATH)
-            .arg(format!("set-active-boot-slot {target_slot}"))
+        let status = Command::new(BOOTCTL_PATH)
+            .args(["set-active-boot-slot", &target_slot.to_string()])
             .status()?;
+        ensure!(status.success(), "Failed to switch to slot {target_slot}");
 
         let post_fs_data = Path::new(ADB_DIR).join("post-fs-data.d");
         utils::ensure_dir_exists(&post_fs_data)?;
