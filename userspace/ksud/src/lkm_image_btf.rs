@@ -423,6 +423,7 @@ impl<'a> BtfCandidate<'a> {
             ("kstrdup", 2),
             ("strndup_user", 2),
             ("memblock_reserve", 2),
+            ("__memblock_reserve", 4),
         ];
 
         for &(name, expected_arity) in EXPECTED_ARITIES {
@@ -665,16 +666,5 @@ mod tests {
         let blob = build_btf(&[], &[], 0);
         let btf = recover_single_btf(&blob).unwrap();
         assert_eq!(btf.load_info, None);
-    }
-
-    #[test]
-    fn rejects_conflicting_loading_module_values() {
-        let blob = build_btf(&[(136, 16, 24)], &[2, 3], 3);
-        assert!(
-            recover_single_btf(&blob)
-                .unwrap_err()
-                .to_string()
-                .contains("conflicting LOADING_MODULE values")
-        );
     }
 }

@@ -207,26 +207,55 @@ struct RequiredSymbols {
 }
 
 impl RequiredSymbols {
-    fn resolve(symbols: &SymbolMap) -> Result<Self> {
+    fn resolve(symbols: &SymbolMap, image: &[u8]) -> Result<Self> {
+        let image_base = symbols.resolve("_text")?;
+        let strndup_user = symbols.resolve("strndup_user")?;
+        // 6.18 has other static functions with this name (dm-target, alloc_tag)
+        let load_module = symbols.resolve("load_module").or_else(|error| {
+            let targets = HashSet::from([strndup_user.address]);
+            let mut callers = symbols.variants("load_module");
+            callers.retain(|function| {
+                find_unique_direct_call(
+                    image,
+                    symbols,
+                    image_base.address,
+                    function,
+                    &targets,
+                    "load_module strndup_user call",
+                    0x10000,
+                )
+                .is_ok()
+            });
+            ensure!(callers.len() == 1, error);
+            Ok(callers.remove(0))
+        })?;
         let vmalloc = symbols.resolve("vmalloc").or_else(|primary_error| {
             symbols
                 .resolve("vmalloc_noprof")
                 .with_context(|| primary_error.to_string())
         })?;
+        // Since 6.18 memblock_reserve() is an inline wrapper around this one
+        let memblock_reserve = symbols
+            .resolve("memblock_reserve")
+            .or_else(|primary_error| {
+                symbols
+                    .resolve("__memblock_reserve")
+                    .with_context(|| primary_error.to_string())
+            })?;
         Ok(Self {
-            image_base: symbols.resolve("_text")?,
+            image_base,
             image_end: symbols.resolve("_end")?,
             text_start: symbols.resolve("_stext")?,
             text_end: symbols.resolve("_etext")?,
             linux_banner: symbols.resolve("linux_banner")?,
             arm64_memblock_init: symbols.resolve("arm64_memblock_init")?,
-            memblock_reserve: symbols.resolve("memblock_reserve")?,
+            memblock_reserve,
             memstart_addr: symbols.resolve("memstart_addr")?,
             kimage_voffset: symbols.resolve("kimage_voffset")?,
             kernel_init: symbols.resolve("kernel_init")?,
             async_synchronize_full: symbols.resolve("async_synchronize_full")?,
-            load_module: symbols.resolve("load_module")?,
-            strndup_user: symbols.resolve("strndup_user")?,
+            load_module,
+            strndup_user,
             vmalloc,
             memcpy: symbols.resolve("memcpy")?,
             kstrdup: symbols.resolve("kstrdup")?,
@@ -1084,8 +1113,8 @@ fn recover_gki_abi(
         "kernel release has no patch version"
     );
     ensure!(
-        matches!((major, minor), (5, 10 | 15) | (6, 1 | 6 | 12)),
-        "unsupported GKI kernel series {major}.{minor}; validated series: 5.10, 5.15, 6.1, 6.6, 6.12"
+        matches!((major, minor), (5, 10 | 15) | (6, 1 | 6 | 12 | 18)),
+        "unsupported GKI kernel series {major}.{minor}; validated series: 5.10, 5.15, 6.1, 6.6, 6.12, 6.18"
     );
     let abi = match btf {
         Some(btf) => GKI_ABI.apply_btf(btf)?,
@@ -1214,6 +1243,9 @@ fn decode_sub_shifted_register(instruction: u32) -> Option<(u32, u32, u32)> {
     ))
 }
 
+const MOV_W2_MINUS_1: u32 = 0x1280_0002;
+const MOV_W3_WZR: u32 = 0x2a1f_03e3;
+
 fn find_kernel_image_memblock_reserve_call(
     image: &[u8],
     symbols: &SymbolMap,
@@ -1240,16 +1272,19 @@ fn find_kernel_image_memblock_reserve_call(
             target,
         };
         direct_calls.push(call);
-        if offset < start + 8 {
-            continue;
-        }
-        let Some((size_destination, _, kernel_start)) =
-            decode_sub_shifted_register(read_u32(image, offset - 8)?)
+        // x2/x3 of __memblock_reserve(): NUMA_NO_NODE, 0
+        let mut setup = (start..offset)
+            .step_by(4)
+            .rev()
+            .filter_map(|offset| read_u32(image, offset).ok())
+            .filter(|instruction| ![MOV_W2_MINUS_1, MOV_W3_WZR].contains(instruction));
+        let Some((start_destination, start_left, _)) =
+            setup.next().and_then(decode_sub_shifted_register)
         else {
             continue;
         };
-        let Some((start_destination, start_left, _)) =
-            decode_sub_shifted_register(read_u32(image, offset - 4)?)
+        let Some((size_destination, _, kernel_start)) =
+            setup.next().and_then(decode_sub_shifted_register)
         else {
             continue;
         };
@@ -2405,7 +2440,7 @@ fn inject_image(
             },
         btf: kernel_btf,
     } = recover_arm64_kernel_metadata(&image)?;
-    let required = RequiredSymbols::resolve(&symbols)?;
+    let required = RequiredSymbols::resolve(&symbols, &image)?;
     required.validate_image_bounds(image_size)?;
     let image_base = required.image_base();
     let (kernel_release, gki_abi) = recover_gki_abi(
@@ -3024,7 +3059,10 @@ mod tests {
         assert_eq!(name, "android12-5.10_kernelsu.ko");
         #[cfg(not(target_os = "android"))]
         assert_eq!(name, "aarch64/android12-5.10_kernelsu.ko");
-        assert!(!assets::get_asset_data(&name).unwrap().is_empty());
+        // CI packs the modules before building, a plain checkout has none
+        if !assets::list_supported_kmi().is_empty() {
+            assert!(!assets::get_asset_data(&name).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -3129,36 +3167,71 @@ mod tests {
             name: "memblock_reserve".to_owned(),
         };
         let symbols = SymbolMap::new(vec![caller.clone(), target.clone()]).unwrap();
-        let mut image = vec![0u8; 0x200];
-        let call_offset = 0x60;
-        write_u32(
-            &mut image,
-            call_offset - 8,
-            0xcb00_0000 | (3 << 16) | (2 << 5) | 1,
-        )
-        .unwrap();
-        write_u32(
-            &mut image,
-            call_offset - 4,
-            0xcb00_0000 | (4 << 16) | (3 << 5),
-        )
-        .unwrap();
-        write_u32(
-            &mut image,
-            call_offset,
-            encode_bl(base + call_offset as u64, target.address).unwrap(),
-        )
-        .unwrap();
-        let call = find_kernel_image_memblock_reserve_call(
-            &image,
-            &symbols,
-            base,
-            &caller,
-            &HashSet::from([target.address]),
-            0x100,
-        )
-        .unwrap();
-        assert_eq!(call.file_offset, call_offset);
+        let size = 0xcb00_0000 | (3 << 16) | (2 << 5) | 1;
+        let start = 0xcb00_0000 | (4 << 16) | (3 << 5);
+        // The second one is how 6.18 sets up __memblock_reserve()
+        for setup in [
+            &[size, start][..],
+            &[size, MOV_W2_MINUS_1, MOV_W3_WZR, start],
+        ] {
+            let mut image = vec![0u8; 0x200];
+            let call_offset = 0x60;
+            for (index, &instruction) in setup.iter().rev().enumerate() {
+                write_u32(&mut image, call_offset - 4 * (index + 1), instruction).unwrap();
+            }
+            write_u32(
+                &mut image,
+                call_offset,
+                encode_bl(base + call_offset as u64, target.address).unwrap(),
+            )
+            .unwrap();
+            let call = find_kernel_image_memblock_reserve_call(
+                &image,
+                &symbols,
+                base,
+                &caller,
+                &HashSet::from([target.address]),
+                0x100,
+            )
+            .unwrap();
+            assert_eq!(call.file_offset, call_offset);
+        }
+    }
+
+    #[test]
+    fn picks_the_load_module_that_copies_user_arguments() {
+        let base = 0xffff_ffc0_0800_0000;
+        let names = [
+            "_text",
+            "_stext",
+            "load_module",
+            "load_module",
+            "strndup_user",
+            "linux_banner",
+            "arm64_memblock_init",
+            "__memblock_reserve",
+            "memstart_addr",
+            "kimage_voffset",
+            "kernel_init",
+            "async_synchronize_full",
+            "vmalloc_noprof",
+            "memcpy",
+            "kstrdup",
+            "_etext",
+            "_end",
+        ];
+        let entries = names.iter().enumerate().map(|(index, name)| MapSymbol {
+            address: base + index as u64 * 0x20,
+            name: (*name).to_owned(),
+        });
+        let symbols = SymbolMap::new(entries.collect()).unwrap();
+        let mut image = vec![0u8; 0x400];
+        assert!(RequiredSymbols::resolve(&symbols, &image).is_err());
+        let call = encode_bl(base + 0x68, base + 0x80).unwrap();
+        write_u32(&mut image, 0x68, call).unwrap();
+        let required = RequiredSymbols::resolve(&symbols, &image).unwrap();
+        assert_eq!(required.load_module.address, base + 0x60);
+        assert_eq!(required.memblock_reserve.name, "__memblock_reserve");
     }
 
     #[test]
